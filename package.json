@@ -1,6 +1,6 @@
 {
   "name": "agent-learning-gate",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Universal review, receipt, and host-adapter gate for durable coding-agent learning",
   "type": "module",
   "bin": {
