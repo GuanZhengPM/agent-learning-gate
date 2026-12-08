@@ -1,6 +1,6 @@
 {
   "name": "agent-learning-gate",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Universal evidence and scope gate for persistent agent learning proposals",
   "type": "module",
   "private": true,

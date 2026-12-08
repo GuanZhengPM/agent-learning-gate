@@ -23,9 +23,10 @@ import {
   renderLedgerContext,
 } from "./ledger.mjs";
 import { parseJsonLines, readJson, redactHome } from "./utils.mjs";
+import { runMemory } from "./memory-cli.mjs";
 
 function usage() {
-  return `agent-learning-gate 0.2.0
+  return `agent-learning-gate 0.3.0
 
 Usage:
   agent-learning-gate check <proposal.json> [--format text|json]
@@ -38,7 +39,14 @@ Usage:
   agent-learning-gate benchmark <cases.jsonl> [--format text|json]
   agent-learning-gate demo [--format text|json]
   agent-learning-gate ledger init|add|none|list|render|path [--project-dir <path>] [options]
+  agent-learning-gate memory init|prepare|check|review|approve|reject|commit|sync|status [options]
   agent-learning-gate version
+
+Memory options (local-first cross-agent evolution & sync):
+  prepare [--hosts claude,codex,pi,antigravity] [--limit 30] [--exclude a,b] [--all]
+  check | review | approve <id> [--force] | reject <id> [--reason "..."]
+  commit [--sync] [--write]     persist approved items locally (Markdown + Git) & advance cursor
+  sync [--hosts ...] [--write]  compile managed rule blocks (defaults to dry-run preview)
 
 Ledger options:
   add   --kind rejected|failed|veto|constraint|superseded --title "..." --why "..."
@@ -212,7 +220,7 @@ export async function main(argv = process.argv.slice(2)) {
     return EXIT_CODES.PASS;
   }
   if (command === "version" || command === "--version" || command === "-v") {
-    process.stdout.write("agent-learning-gate 0.2.0\n");
+    process.stdout.write("agent-learning-gate 0.3.0\n");
     return EXIT_CODES.PASS;
   }
 
@@ -258,6 +266,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (command === "ledger") return runLedger(argv, format);
+  if (command === "memory") return runMemory(argv, format);
 
   const filePath = argv[1];
   if (!filePath) throw new Error(`${command} requires a file path.`);

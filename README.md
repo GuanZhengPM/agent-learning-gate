@@ -1,7 +1,7 @@
 # Agent Learning Gate
 
-> Governance gateway for coding agent learning, rules, and decision memory.  
-> 面向 Coding Agent 的规则演进与长期记忆治理网关：管控规则写入依据，防止一次性反馈固化为全局规则；维护决策账本，避免跨会话重复尝试已否决的方案。
+> Control what coding agents write to long-term rules, keep track of ruled-out approaches, and sync vetted preferences across local agents.  
+> 控制 Coding Agent 往长期规则里写什么、记录已经试过不可行的方案，并把审核过的个人偏好同步到本机多个 Agent 工具。
 
 [简体中文](#简体中文) · [English](#english)
 
@@ -11,57 +11,86 @@
 
 ## 简体中文
 
-### 背景与解决的问题
+### 解决什么问题
 
-在长期使用 Claude Code、Codex、Cursor 等 Coding Agent 时，Agent 的自主学习与记忆持久化通常面临两个矛盾的工程问题：
+同时、长期使用 Claude Code、Codex、Cursor、pi 等 Coding Agent 时，通常会出现三个实际问题：
 
-1. **规则过度固化（False Learning）**：用户在单次对话中针对具体场景给出的临时修正或随口反馈，容易被 Agent 误判为通用准则并写入 `CLAUDE.md`、`.cursorrules` 或全局 Memory，导致后续所有无关联任务都被带偏；
-2. **负向经验丢失（Repeated Failures）**：开发过程中被明确否决的方案、已验证不可行的路径（Negative Examples），在开启新会话后丢失上下文，导致新会话中的 Agent 反复提出相同的错误方案。
+1. **临时指令被误写成长期规则**：单次对话里的随口反馈或局部权宜做法，容易被 Agent 直接写进 `CLAUDE.md`、`AGENTS.md` 或全局配置，影响后续不相关的任务。
+2. **试过不可行的方案反复重来**：开发过程中被否决的思路或实测失败的方案，换一个新会话就会丢失，Agent 容易再次尝试同一条死路。
+3. **多工具之间的偏好割裂**：在一个工具里反复纠正过的习惯（例如 Git 推送方式、排版风格、本机环境限制），切到另一个工具还得重新说明。
 
-Agent Learning Gate 通过两套机制治理 Agent 的学习链路：
-* **学习门禁**：对写入长期记忆、规则与 Skill 的操作进行依据与作用域审查；
-* **决策账本**：在项目根目录维护结构化的 `DECISIONS.md`，正向偏好与负向经验均保留，开工自动注入上下文。
+Agent Learning Gate 通过三块能力对应解决这三件事：
+* **写入前审查**：Agent 试图修改规则、记忆或 Skill 文件时先拦截，检查是否有明确依据、适用范围是否合理；
+* **项目决策记录（`DECISIONS.md`）**：在项目根目录维护一份简单的决策与失败记录，新会话启动时自动带入上下文；
+* **跨工具历史整理与本地同步（`memory`，v0.3+）**：读取本机多个 Agent 的历史对话，整理出偏好、失败记录和常用流程，经人工确认后同步到各工具的配置文件。
 
-### 架构设计
+### 整体结构
 
 ```text
-宿主适配器 (Host Adapters)
-  Claude Code Hook · Codex Plugin · Cursor Agent · Pi Extension · 通用 CLI
+宿主接入层 (Host Adapters)
+  Claude Code Hook · Codex Plugin · Cursor Agent · Pi Extension · CLI
                      │
                      ▼
-与宿主解耦的规则引擎 (Core Engine)
-  ├─ 学习门禁：依据充分性 + 项目作用域 + 目标位置 + 潜在冲突 → [PASS / BLOCK / ABSTAIN]
-  └─ 决策账本：追加式 DECISIONS.md + 新会话上下文注入 + 结束前强制记录检查
+本地核心模块 (Core)
+  ├─ 写入前审查：依据检查 + 适用范围 + 目标路径 + 冲突检测 → [PASS / BLOCK / ABSTAIN]
+  ├─ 项目决策记录：DECISIONS.md + 新会话自动注入 + 会话结束前检查
+  └─ 跨工具整理与同步：prepare (降噪投影) → 本机 Agent 提炼 → check / approve → commit (本地 Git) → sync
 ```
 
 ### 核心能力
 
-#### 1. 学习门禁 (Learning Gate)
-Agent 试图调用工具修改受保护的规则文件时触发拦截：
-* **充分性检验**：排除含义模糊的褒扬（如用户输入“干得漂亮”，拒绝持久化为全局规则）或单次局部 workaround；
-* **作用域匹配**：检查规则内容是否仅适用于当前单一子模块，若是则阻止写入全局规则；
-* **操作绑定与回执**：通过精确的 diff 和操作哈希绑定改动，在宿主支持时触发原生权限确认（如 Claude Code），在无交互权限通道的宿主中明确拦截并输出已审查回执（如 Codex / Cursor）。
+#### 1. 规则写入前审查
+当 Agent 试图调用工具修改受保护的规则或记忆文件时触发拦截：
+* **依据检查**：过滤模糊表扬（例如“干得漂亮”）或一次性临时处理，避免被当成长久规则写入；
+* **范围检查**：识别仅适用于当前子模块的约定，避免直接写入全局配置；
+* **精确改动绑定**：通过 diff 与哈希绑定本次修改；Claude Code / Pi 触发原生确认弹窗，Codex / Cursor 拦截直接写入并输出待审 diff 回执。
 
-#### 2. 决策账本 (Decision Ledger)
-* **负向方案保留**：将确认不可行的技术方案、已淘汰的依赖库与用户声明的边界写入 `DECISIONS.md`；
-* **会话启动注入**：新会话通过 Hook 自动将历史决策加载至上下文前置提示中，明确告知 Agent“哪些方案已被排除，请勿再次尝试”；
-* **收工强制检查**：对产生过代码变更但未登记决策的会话进行拦截，督促记录本次尝试的取舍结论。
+#### 2. 项目决策与失败记录（`DECISIONS.md`）
+* **保留排除项**：把确认不可行的技术方案、淘汰的依赖和项目约束追加记录到 `DECISIONS.md`；
+* **新会话自动带入**：通过启动 Hook 将当前有效的历史记录加载到上下文中，提前告知 Agent 哪些路已经试过不行；
+* **结束前提醒**：如果本次会话改了代码但没有登记结论，在结束前提醒补充记录（或显式标记本次无需记录）。
 
-### 宿主支持矩阵
+#### 3. 跨工具历史整理与本地同步（`memory`，v0.3+）
+纯本地运行，不依赖云端服务，流程为 **`prepare → 本机 Agent 提炼 → check/review → commit → sync`**：
+* **多工具日志整理**：读取本机 **Claude Code / Codex / pi / Antigravity** 的 JSONL 会话日志，去掉冗长的工具输出和系统模板，保留人类发言、精简后的模型回复和连续工具报错片段，按行为特征（长回复后的短追问、多轮交互、连续报错）排序，生成 `jobs/sessions_digest.jsonl` 和 `jobs/EXTRACT_JOB.md`（支持 `--exclude` 排除指定项目或关键词）；
+* **三类结构化条目**：
+  * **正反对比偏好**：同时写清倾向的做法（`prefer`）和要避免的做法（`avoid`），并标注适用范围；
+  * **已排除路径**：记录失败方案与原因，支持结合 Git 历史检查关联文件是否已有变动；
+  * **可复用流程（Workflow）**：记录触发场景、步骤和验收标准；
+* **本地存储与配置同步**：所有提案先过依据校验、重复与极性冲突检测及人工确认，再 `commit` 写入 `~/.agent-learning-gate/memory/`（Markdown + 本地 Git 历史）并推进游标；`sync --write` 通过受控区块（`<!-- agent-learning-gate:start -->`）同步到 `CLAUDE.md`、`AGENTS.md` 及 pi / Antigravity 的 `SKILL.md`，不改动原有手写内容。
 
-| 宿主 | 写入前拦截 | 授权方式 | 账本新会话注入 | 账本结束前检查 |
+```bash
+# 1. 初始化本地存储 (~/.agent-learning-gate/memory)
+agent-learning-gate memory init
+
+# 2. 增量读取多工具历史对话，生成 jobs/EXTRACT_JOB.md
+agent-learning-gate memory prepare --hosts claude,codex,pi,antigravity --limit 30
+
+# 3. 让任意本机 Agent 执行 EXTRACT_JOB.md 生成 proposals/*.json，然后校验并审核
+agent-learning-gate memory check
+agent-learning-gate memory review
+agent-learning-gate memory approve <proposal-id>
+
+# 4. 提交到本地 Markdown + Git 并预览/写入各工具配置
+agent-learning-gate memory commit --sync
+agent-learning-gate memory sync --write
+```
+
+### 宿主支持情况
+
+| 宿主 | 写入前拦截 | 确认方式 | 决策记录新会话带入 | 结束前检查 |
 | :--- | :---: | :--- | :---: | :---: |
-| **Claude Code** | 是 | 原生精确 `ask` 确认弹窗 | 是 | 是 |
-| **Codex** | 是 | 拦截受保护 patch，输出待审建议与 diff | 是 | 是 |
-| **Cursor** | 是 | 拦截受保护写入，输出待审建议与 diff | 是 | 否（CLI 模式无 stop hook） |
-| **Pi** | 是 | TUI 原生选择菜单 | 否 | 否 |
-| **Generic CLI / CI** | 否（手动调用） | 命令行 `agent-learning-gate` | 手动 `ledger render` | 否 |
+| **Claude Code** | 支持 | 原生 `ask` 确认弹窗 | 支持 | 支持 |
+| **Codex** | 支持 | 拦截受保护 patch，输出待审 diff | 支持 | 支持 |
+| **Cursor** | 支持 | 拦截受保护写入，输出待审 diff | 支持 | 否（CLI 无 stop hook） |
+| **Pi** | 支持 | TUI 选择菜单 | 否 | 否 |
+| **通用 CLI / CI** | 手动调用 | 命令行 `agent-learning-gate` | 手动 `ledger render` | 否 |
 
 ### 快速开始
 
 #### 安装全局 CLI
 
-要求：Node.js 18+
+环境要求：Node.js 18+
 
 ```bash
 cd /path/to/agent-learning-gate
@@ -71,54 +100,57 @@ agent-learning-gate capabilities
 
 #### 接入主流宿主
 
-##### 1. Claude Code
+##### Claude Code
 
 ```bash
 claude plugin marketplace add /path/to/agent-learning-gate
 claude plugin install agent-learning-gate@agent-learning-gate --scope user
 ```
-*重启 Claude Code 并运行 `/hooks`，确认插件加载成功。*
+*重启 Claude Code 后运行 `/hooks` 确认生效。*
 
-##### 2. Codex
+##### Codex
 
 ```bash
 codex plugin marketplace add /path/to/agent-learning-gate
 codex plugin add agent-learning-gate@agent-learning-gate
 ```
-*在 `/hooks` 中审查并信任当前插件 Hook。*
+*在 `/hooks` 中审查并信任对应 Hook。*
 
-### 命令行常用指令
+### 常用命令
 
 ```bash
-# 审查一份学习建议提案（返回 PASS / BLOCK / ABSTAIN）
+# 审查一条规则提案（返回 PASS / BLOCK / ABSTAIN）
 agent-learning-gate check proposal.json --format json
 
-# 绑定项目目录与具体宿主生成待审回执
+# 绑定项目目录与宿主，生成待审回执
 agent-learning-gate review proposal.json --project-dir "$PWD" --host codex
 
-# 核对外部写入是否与回执严格一致
+# 核对外部手动修改是否与回执一致
 agent-learning-gate verify review-receipt.json
 
-# 初始化决策账本
+# 初始化项目 DECISIONS.md
 agent-learning-gate ledger init
 
-# 记录一项被否决的方案
+# 记录一条已排除的方案
 agent-learning-gate ledger add \
   --kind rejected \
   --title "使用全量重构替代增量修补" \
   --why "破坏既有公共 API 兼容性，已被单元测试证伪" \
   --source tool
 
-# 查看当前生效的决策记录
+# 查看当前有效的决策记录
 agent-learning-gate ledger list --format json
 ```
 
 ### 受保护的目标路径
 
-门禁分类器覆盖各工具常见的全局与项目级指令文件：
 * `CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/`
 * `AGENTS.md`, `AGENT.md`, `.agents/skills/`
 * `.cursorrules`, `.cursor/rules/`
+
+### 参考与致谢
+
+离线整理与同步模块的部分架构思路参考了 [NevaMind-AI/memU](https://github.com/NevaMind-AI/memU)（Apache-2.0），包括 `prepare -> 本机 Agent 提炼 -> commit` 的三段式流程、提交成功后再推进会话游标、跳过自身提炼会话，以及 `No-op` / `Patch in place` 的提炼原则，感谢他们的开源贡献。
 
 ### License
 
@@ -130,23 +162,18 @@ agent-learning-gate ledger list --format json
 
 ## English
 
-### Overview
+### What Problem This Solves
 
-Agent Learning Gate governs how coding agents acquire long-term knowledge. It addresses two core challenges:
+When working with Claude Code, Codex, Cursor, and pi over time, three recurring issues show up:
 
-1. **Rule Overfitting**: Validates evidence and scope before writing to persistent instructions (e.g., `CLAUDE.md`, `.cursorrules`), preventing transient user feedback from turning into unintended global directives.
-2. **Negative Experience Retention**: Preserves discarded approaches and user-rejected paths in an append-only `DECISIONS.md`, injecting them into new sessions so agents do not repeatedly retry failed solutions.
+1. **One-off feedback turning into global rules**: Casual turn-level remarks or local workarounds get written directly into `CLAUDE.md`, `AGENTS.md`, or global rules and affect unrelated tasks later.
+2. **Retrying ruled-out approaches**: Solutions already rejected by the user or disproven by tests are forgotten in fresh sessions, so agents repeat the same dead ends.
+3. **Fragmented preferences across tools**: Working habits corrected in one coding agent have to be repeated from scratch when switching to another.
 
-### Problem Statement & Background
-
-When working with coding agents over extended timelines (Claude Code, Codex, Cursor), persistent agent memory introduces two conflicting failure modes:
-
-1. **Rule Overfitting (False Learning)**: Casual user corrections or temporary workarounds in a single session are frequently generalized by the agent and written into `CLAUDE.md`, `.cursorrules`, or global memory files, contaminating all subsequent unrelated sessions.
-2. **Loss of Negative Experience (Repeated Failures)**: Approaches explicitly rejected by the user or invalidated by unit tests are forgotten once a session ends, leading agents in new sessions to repeatedly propose the exact same dead ends.
-
-Agent Learning Gate provides two coordinated mechanisms to govern this lifecycle:
-* **Learning Gate**: Audits proposed modifications to persistent rules, memories, and skills for empirical evidence and project scope.
-* **Decision Ledger**: Maintains an append-only `DECISIONS.md` file in the project root, preserving both positive constraints and rejected negative approaches, injected automatically into every new session.
+Agent Learning Gate addresses these with three local-first capabilities:
+* **Pre-write review**: Intercepts edits to rule, memory, and skill files and checks evidence, scope, and conflicts before changes land.
+* **Project decision log (`DECISIONS.md`)**: Keeps an append-only record of rejected approaches and constraints, injected automatically at session start.
+* **Cross-agent history distillation & local sync (`memory`, v0.3+)**: Compacts local JSONL transcripts across Claude Code, Codex, pi, and Antigravity, distills contrastive preferences, ruled-out paths, and reusable workflows, and syncs approved items back to each tool's native config files.
 
 ### Architecture
 
@@ -155,37 +182,56 @@ Host Adapters
   Claude Code Hook · Codex Plugin · Cursor Agent · Pi Extension · Generic CLI
                      │
                      ▼
-Host-Decoupled Policy Engine
-  ├─ Learning Gate: Evidence Sufficiency + Project Scope + Target Path + Conflict Check → [PASS / BLOCK / ABSTAIN]
-  └─ Decision Ledger: Append-only DECISIONS.md + Session Context Injection + Exit Verification Hook
+Local Core
+  ├─ Pre-Write Review: Evidence + Scope + Target Path + Conflict Check → [PASS / BLOCK / ABSTAIN]
+  ├─ Project Decision Log: DECISIONS.md + Session Start Injection + Pre-Exit Check
+  └─ Cross-Agent Memory Sync: prepare (compacted digests) → local agent extraction → check / approve → commit (local Git) → sync
 ```
 
 ### Core Capabilities
 
-#### 1. Learning Gate
-Intercepts tool invocations attempting to modify protected instruction files:
-* **Sufficiency Check**: Filters out ambiguous praise (e.g., user says "great job", rejecting persistent rule creation) or one-off local hacks.
-* **Scope Matching**: Validates whether a proposed guideline applies only to a sub-package before allowing writes to global configuration.
-* **Operation Binding & Receipts**: Binds exact diffs and content hashes to non-authorizing receipts. Prompts native UI confirmations where supported (Claude Code) or blocks unverified direct writes while outputting review receipts (Codex, Cursor).
+#### 1. Pre-Write Review
+Intercepts tool calls targeting protected instruction files:
+* **Evidence check**: Blocks vague praise (e.g., "great job") or one-off workarounds from becoming permanent rules.
+* **Scope check**: Prevents module-specific instructions from leaking into global configuration.
+* **Exact diff binding**: Binds target path, diff, and content hash; prompts native confirmation where supported (Claude Code, Pi) or blocks direct writes and outputs a review receipt (Codex, Cursor).
 
-#### 2. Decision Ledger
-* **Negative Approach Retention**: Logs invalidated technical routes, discarded dependencies, and user-defined constraints into `DECISIONS.md`.
-* **New Session Injection**: Injects past decisions into the agent's initial prompt context via startup hooks, warning the model in advance of ruled-out solutions.
-* **Pre-Exit Verification**: Intercepts the first session conclusion attempt if code modifications occurred without corresponding decision tracking.
+#### 2. Project Decision Log (`DECISIONS.md`)
+* **Record ruled-out approaches**: Logs rejected technical routes, discarded dependencies, and project constraints in `DECISIONS.md`.
+* **Automatic session injection**: Loads active entries at session start so fresh sessions see what was already tried and ruled out.
+* **Pre-exit check**: Prompts for a decision record (or an explicit `ledger none` marker) before wrapping up a session that modified code.
+
+#### 3. Cross-Agent History Distillation & Local Sync (`memory`, v0.3+)
+Runs completely locally without a cloud backend (`prepare → local agent extraction → check/review → commit → sync`):
+* **Language-agnostic transcript compaction**: Reads JSONL sessions from **Claude Code, Codex, pi, and Antigravity**, strips verbose tool dumps and system boilerplate, keeps human turns, compact assistant replies, and tool error streaks, ranks sessions by behavioral cues, and emits `jobs/sessions_digest.jsonl` + `jobs/EXTRACT_JOB.md` (with `--exclude` filtering).
+* **Three structured tracks**:
+  * **Contrastive preferences**: Pairs `prefer` and `avoid` with explicit scope and optional `beforeAfter` examples.
+  * **Ruled-out paths**: Tracks disproven engineering approaches with Git-based staleness checks on watched paths.
+  * **Reusable workflows**: Records trigger conditions, steps, and verification criteria.
+* **Local Git truth store & managed-block sync**: Approved proposals commit atomically to `~/.agent-learning-gate/memory/` (Markdown + local Git history) and advance the crash-safe session cursor; `sync --write` updates managed blocks (`<!-- agent-learning-gate:start -->`) in `CLAUDE.md`, `AGENTS.md`, and pi / Antigravity `SKILL.md` without touching hand-written sections.
+
+```bash
+agent-learning-gate memory init
+agent-learning-gate memory prepare --hosts claude,codex,pi,antigravity --limit 30
+# Have any local coding agent execute jobs/EXTRACT_JOB.md to write proposals/*.json
+agent-learning-gate memory check
+agent-learning-gate memory review
+agent-learning-gate memory approve <proposal-id>
+agent-learning-gate memory commit --sync
+agent-learning-gate memory sync --write
+```
 
 ### Host Compatibility Matrix
 
-| Host | Pre-Write Interception | Authorization Channel | Ledger Session Injection | Ledger Exit Enforcement |
+| Host | Pre-Write Interception | Authorization Channel | Decision Log Injection | Pre-Exit Check |
 | :--- | :---: | :--- | :---: | :---: |
-| **Claude Code** | Yes | Native precise `ask` dialog | Yes | Yes |
+| **Claude Code** | Yes | Native `ask` dialog | Yes | Yes |
 | **Codex** | Yes | Blocks protected patch; outputs review diff | Yes | Yes |
-| **Cursor** | Yes | Blocks protected write; outputs review diff | Yes | No (CLI mode lacks stop hook) |
-| **Pi** | Yes | Native TUI selection menu | No | No |
-| **Generic CLI / CI** | No (manual) | Command-line `agent-learning-gate` | Manual `ledger render` | No |
+| **Cursor** | Yes | Blocks protected write; outputs review diff | Yes | No (CLI lacks stop hook) |
+| **Pi** | Yes | Native TUI menu | No | No |
+| **Generic CLI / CI** | Manual | Command-line `agent-learning-gate` | Manual `ledger render` | No |
 
 ### Quick Start
-
-#### Install Global CLI
 
 Requirements: Node.js 18+
 
@@ -195,56 +241,29 @@ npm install -g .
 agent-learning-gate capabilities
 ```
 
-#### Connect to Hosts
-
-##### 1. Claude Code
+#### Claude Code
 
 ```bash
 claude plugin marketplace add /path/to/agent-learning-gate
 claude plugin install agent-learning-gate@agent-learning-gate --scope user
 ```
-*Restart Claude Code and run `/hooks` to verify installation.*
 
-##### 2. Codex
+#### Codex
 
 ```bash
 codex plugin marketplace add /path/to/agent-learning-gate
 codex plugin add agent-learning-gate@agent-learning-gate
 ```
-*Review and trust the hook under `/hooks`.*
-
-### Common CLI Commands
-
-```bash
-# Evaluate a learning proposal (returns PASS / BLOCK / ABSTAIN)
-agent-learning-gate check proposal.json --format json
-
-# Bind target directory and host to generate a review receipt
-agent-learning-gate review proposal.json --project-dir "$PWD" --host codex
-
-# Verify external manual write strictly matches the review receipt
-agent-learning-gate verify review-receipt.json
-
-# Initialize project decision ledger
-agent-learning-gate ledger init
-
-# Record an explicitly rejected approach
-agent-learning-gate ledger add \
-  --kind rejected \
-  --title "Replace incremental parser with full AST rebuild" \
-  --why "Violates backward API compatibility; falsified by unit tests" \
-  --source tool
-
-# List active decisions in structured JSON
-agent-learning-gate ledger list --format json
-```
 
 ### Protected Target Paths
 
-Covers common instruction and rule paths across IDEs and agents:
 * `CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/`
 * `AGENTS.md`, `AGENT.md`, `.agents/skills/`
 * `.cursorrules`, `.cursor/rules/`
+
+### Acknowledgments
+
+Part of the offline distillation and sync architecture was inspired by [NevaMind-AI/memU](https://github.com/NevaMind-AI/memU) (Apache-2.0), including the `prepare -> local agent extraction -> commit` workflow, advancing the session cursor only after commit, skipping self-extraction sessions, and the `No-op` / `Patch in place` extraction guidelines. Thanks to the memU contributors for their open-source work.
 
 ### License
 
